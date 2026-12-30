@@ -21,6 +21,7 @@ jobs:
           #pragma once
           // Finds ore-coloured patches in a small copy of the screen. No game memory is read.
           #include <algorithm>
+          #include <cmath>
           #include <cstdint>
           #include <vector>
 
@@ -29,11 +30,11 @@ jobs:
           enum Ore { Diamond, Emerald, Gold, Redstone, Lapis, OreCount };
           struct OreInfo { const char *key, *label; float hueLow, hueHigh, minSat, minVal; float r, g, b; };
           inline const OreInfo kOres[OreCount] = {
-              {"diamond", "Diamond", 164, 186, 0.45f, 0.30f, 0.25f, 0.95f, 0.90f},
-              {"emerald", "Emerald", 130, 154, 0.65f, 0.30f, 0.10f, 1.00f, 0.40f},
+              {"diamond", "Diamond", 162, 188, 0.35f, 0.18f, 0.25f, 0.95f, 0.90f},
+              {"emerald", "Emerald", 130, 154, 0.65f, 0.18f, 0.10f, 1.00f, 0.40f},
               {"gold", "Gold", 46, 62, 0.62f, 0.55f, 1.00f, 0.85f, 0.10f},
-              {"redstone", "Redstone", 353, 7, 0.85f, 0.35f, 1.00f, 0.10f, 0.10f},
-              {"lapis", "Lapis", 214, 232, 0.75f, 0.25f, 0.20f, 0.35f, 1.00f},
+              {"redstone", "Redstone", 353, 7, 0.85f, 0.22f, 1.00f, 0.10f, 0.10f},
+              {"lapis", "Lapis", 214, 232, 0.75f, 0.16f, 0.20f, 0.35f, 1.00f},
           };
 
           // Index of the ore this pixel looks like, or -1.
@@ -54,15 +55,39 @@ jobs:
             return -1;
           }
 
+          // A camera matrix (column-major): unit forward row, the other two at right angles.
+          inline bool isWorldViewProj(const float *m) {
+            for (int i = 0; i < 16; ++i)
+              if (!std::isfinite(m[i])) return false;
+            auto dot = [&](int a, int b) { return m[a] * m[b] + m[a + 4] * m[b + 4] + m[a + 8] * m[b + 8]; };
+            const float l0 = std::sqrt(dot(0, 0)), l1 = std::sqrt(dot(1, 1)), l3 = std::sqrt(dot(3, 3));
+            if (std::fabs(l3 - 1.f) > 0.02f || l0 < 0.2f || l0 > 6.f || l1 < 0.2f || l1 > 6.f) return false;
+            if (std::fabs(dot(0, 3)) > 0.02f * l0 || std::fabs(dot(1, 3)) > 0.02f * l1) return false;
+            if (std::fabs(dot(0, 1)) > 0.02f * l0 * l1) return false;
+            return !(std::fabs(m[3]) < 1e-6f && std::fabs(m[7]) < 1e-6f);
+          }
+
+          // The flat screen projection used by buttons, hotbar and menus.
+          inline bool isUiProj(const float *m) {
+            return m[3] == 0.f && m[7] == 0.f && m[11] == 0.f && std::fabs(m[15] - 1.f) < 1e-3f &&
+                   m[0] != 0.f && m[5] != 0.f && std::fabs(m[0]) < 0.05f && std::fabs(m[5]) < 0.05f;
+          }
+
+          // Stone and deepslate: little colour, not black, not white.
+          inline bool isStone(int r, int g, int b) {
+            const int hi = std::max({r, g, b}), lo = std::min({r, g, b});
+            return hi >= 20 && hi <= 200 && (hi - lo) * 4 <= hi;
+          }
+
           struct Blob { int ore; float x, y; int size; };  // x, y in 0..1, y up
 
           // rgba is bottom row first, as glReadPixels returns it.
-          inline std::vector<Blob> findBlobs(const uint8_t *rgba, int w, int h, unsigned enabled, int minSize) {
+          inline std::vector<Blob> findBlobs(const uint8_t *rgba, int w, int h, unsigned enabled, int minSize, bool skipHud = true) {
             std::vector<int8_t> kind(static_cast<size_t>(w) * h, -1);
             for (int y = 0; y < h; ++y)
               for (int x = 0; x < w; ++x) {
                 // Leave out the hotbar (bottom) and the top buttons.
-                if (y < h * 0.17f || y > h * 0.90f) continue;
+                if (skipHud && (y < h * 0.17f || y > h * 0.90f)) continue;
                 const uint8_t *p = rgba + (static_cast<size_t>(y) * w + x) * 4;
                 kind[static_cast<size_t>(y) * w + x] = static_cast<int8_t>(classify(p[0], p[1], p[2], enabled));
               }
@@ -75,6 +100,7 @@ jobs:
               stack.assign(1, start);
               long sx = 0, sy = 0;
               int n = 0;
+              int x0 = w, x1 = 0, y0 = h, y1 = 0;
               while (!stack.empty()) {
                 const int at = stack.back();
                 stack.pop_back();
@@ -82,9 +108,13 @@ jobs:
                 sx += x;
                 sy += y;
                 ++n;
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
                 // Ore specks are spaced apart, so join pixels a few steps away into one block.
-                for (int dy = -3; dy <= 3; ++dy)
-                  for (int dx = -3; dx <= 3; ++dx) {
+                for (int dy = -6; dy <= 6; ++dy)
+                  for (int dx = -6; dx <= 6; ++dx) {
                     const int nx = x + dx, ny = y + dy;
                     if (nx < 0 || ny < 0 || nx >= w || ny >= h || kind[ny * w + nx] != ore) continue;
                     kind[ny * w + nx] = -1;
@@ -92,7 +122,15 @@ jobs:
                   }
               }
               // Huge patches are sky, water or a menu, not ore.
-              if (n >= minSize && n < w * h / 25)
+              if (n < minSize || n >= w * h / 25) continue;
+              // Ore is coloured specks in stone. Shirts and solid blocks are one flat colour with no stone.
+              int stone = 0, area = 0;
+              for (int y = std::max(y0 - 1, 0); y <= std::min(y1 + 1, h - 1); ++y)
+                for (int x = std::max(x0 - 1, 0); x <= std::min(x1 + 1, w - 1); ++x, ++area) {
+                  const uint8_t *p = rgba + (static_cast<size_t>(y) * w + x) * 4;
+                  stone += isStone(p[0], p[1], p[2]);
+                }
+              if (stone * 5 >= area && n * 10 <= area * 7)
                 out.push_back({ore, (sx / static_cast<float>(n) + 0.5f) / w, (sy / static_cast<float>(n) + 0.5f) / h, n});
             }
             std::sort(out.begin(), out.end(), [](const Blob &a, const Blob &b) { return a.size > b.size; });
@@ -122,13 +160,13 @@ jobs:
 
           std::atomic<bool> gOn{true}, gStatus{true};
           std::atomic<unsigned> gEnabled{1u << ob::Diamond};
-          std::atomic<int> gStrength{70}, gMinSize{4};
+          std::atomic<int> gStrength{70}, gMinSize{6};
 
           using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
           SwapFn gSwap = nullptr;
           bool gHooked = false;
 
-          constexpr int kW = 480, kH = 216;
+          constexpr int kW = 800, kH = 360;
 
           struct Painter {
             GLuint program = 0, vao = 0, vbo = 0, fbo = 0, rbo = 0;
@@ -170,9 +208,9 @@ jobs:
             }
 
             // Shrinks the finished frame and looks for ore colours in it.
-            void look(int width, int height) {
+            void look(GLuint target, int width, int height, bool overUi) {
               while (glGetError() != GL_NO_ERROR) {}
-              glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
               glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
               glBlitFramebuffer(0, 0, width, height, 0, 0, kW, kH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
               glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
@@ -183,31 +221,36 @@ jobs:
               glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
               glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
               error = glGetError();
-              if (error == GL_NO_ERROR) blobs = ob::findBlobs(pixels.data(), kW, kH, gEnabled, gMinSize);
+              if (error == GL_NO_ERROR) blobs = ob::findBlobs(pixels.data(), kW, kH, gEnabled, gMinSize, overUi);
               else blobs.clear();
             }
 
-            void beams(int width, int height) {
+            void beams(GLuint target, int width, int height) {
               if (blobs.empty()) return;
               std::vector<float> v;
-              const float alpha = gStrength / 100.f, half = 14.f / width;
+              const float alpha = gStrength / 100.f, half = 14.f, length = height * 0.3f;
+              // One ray up, down, left and right, so it shows whichever way the face points.
+              const float ways[4][2] = {{0, 1}, {0, -1}, {-1, 0}, {1, 0}};
               for (const ob::Blob &b : blobs) {
                 const ob::OreInfo &o = ob::kOres[b.ore];
-                const float x = b.x * 2 - 1, y = b.y * 2 - 1;
-                auto point = [&](float px, float py, float a) {
-                  v.insert(v.end(), {px, py, o.r, o.g, o.b, a});
-                };
-                // Two halves: bright in the middle, clear at both sides.
-                for (float side : {-half, half}) {
-                  point(x, y, alpha);
-                  point(x + side, y, 0);
-                  point(x + side, 1, 0);
-                  point(x, y, alpha);
-                  point(x + side, 1, 0);
-                  point(x, 1, alpha * 0.35f);
+                const float x = b.x * width, y = b.y * height;
+                for (const auto &w : ways) {
+                  auto point = [&](float along, float across, float a) {
+                    const float px = x + w[0] * along - w[1] * across, py = y + w[1] * along + w[0] * across;
+                    v.insert(v.end(), {px / width * 2 - 1, py / height * 2 - 1, o.r, o.g, o.b, a});
+                  };
+                  // Bright in the middle, clear at the sides and the tip.
+                  for (float side : {-half, half}) {
+                    point(0, 0, alpha);
+                    point(0, side, 0);
+                    point(length, side, 0);
+                    point(0, 0, alpha);
+                    point(length, side, 0);
+                    point(length, 0, 0);
+                  }
                 }
               }
-              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              glBindFramebuffer(GL_FRAMEBUFFER, target);
               glViewport(0, 0, width, height);
               glUseProgram(program);
               glBindVertexArray(vao);
@@ -224,7 +267,7 @@ jobs:
             }
 
             // Runs one frame and puts every GL setting it touches back.
-            void frame(int width, int height, bool scan) {
+            void frame(int width, int height, bool scan, bool overUi) {
               GLint prog, vaoOld, vbo0, pack, readFb, drawFb, rb, view[4];
               GLint align, rowLength, skipRows, skipPixels, eqRgb, eqA, srcRgb, dstRgb, srcA, dstA;
               glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -253,8 +296,10 @@ jobs:
               glColorMask(1, 1, 1, 1);
 
               if (program || init()) {
-                if (scan) look(width, height);
-                beams(width, height);
+                // Under the UI, draw into whatever the game is drawing into right now.
+                const GLuint target = overUi ? 0 : static_cast<GLuint>(drawFb);
+                if (scan) look(target, width, height, overUi);
+                beams(target, width, height);
               }
 
               glUseProgram(prog);
@@ -282,12 +327,66 @@ jobs:
           Painter gPainter;
           EGLContext gContext = EGL_NO_CONTEXT;
 
+          // Per frame: world camera seen, then the UI camera, then beams go in between.
+          thread_local bool gWorld = false, gUi = false, gDone = false, gDrawing = false;
+          bool gUnder = false;
+          unsigned gFrames = 0;
+          int gScreenWidth = 0;
+
+          using MatrixFn = void (*)(GLint, GLsizei, GLboolean, const GLfloat *);
+          using ElementsFn = void (*)(GLenum, GLsizei, GLenum, const void *);
+          using InstancedFn = void (*)(GLenum, GLsizei, GLenum, const void *, GLsizei);
+          using ArraysFn = void (*)(GLenum, GLint, GLsizei);
+          MatrixFn gMatrix = nullptr;
+          ElementsFn gElements = nullptr;
+          InstancedFn gInstanced = nullptr;
+          ArraysFn gArrays = nullptr;
+
+          void matrixHook(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
+            if (!gDrawing && !gDone && gOn && value && count >= 1) {
+              float m[16];
+              for (int i = 0; i < 16; ++i) m[i] = transpose ? value[(i % 4) * 4 + i / 4] : value[i];
+              if (ob::isWorldViewProj(m)) gWorld = true;
+              else if (gWorld && ob::isUiProj(m)) gUi = true;
+            }
+            gMatrix(location, count, transpose, value);
+          }
+
+          void beforeDraw() {
+            if (!gUi || gDone || gDrawing || !gOn || eglGetCurrentContext() != gContext) return;
+            GLint view[4];
+            glGetIntegerv(GL_VIEWPORT, view);
+            if (view[2] * 2 < gScreenWidth || view[3] <= 0) return;
+            gDrawing = true;
+            gPainter.frame(view[2], view[3], gFrames % 4 == 0, false);
+            gDrawing = false;
+            gDone = true;
+          }
+
+          void elementsHook(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+            beforeDraw();
+            gElements(mode, count, type, indices);
+          }
+          void instancedHook(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei copies) {
+            beforeDraw();
+            gInstanced(mode, count, type, indices, copies);
+          }
+          void arraysHook(GLenum mode, GLint first, GLsizei count) {
+            beforeDraw();
+            gArrays(mode, first, count);
+          }
+
+          void hookGl(const char *name, void *detour, void **original) {
+            void *gl = dlopen("libGLESv2.so", RTLD_NOW);
+            if (void *target = gl ? dlsym(gl, name) : nullptr) pl::memory::hook(target, detour, original);
+          }
+
           void showStatus() {
             std::vector<pl::modmenu::DrawCommand> commands;
             if (gStatus) {
               char line[160];
-              std::snprintf(line, sizeof line, "Ore Beams 0.1.0 | patches: %zu | gl error: 0x%x",
-                            gPainter.blobs.size(), static_cast<unsigned>(gPainter.error));
+              std::snprintf(line, sizeof line, "Ore Beams 0.3.0 | patches: %zu | gl error: 0x%x | %s",
+                            gPainter.blobs.size(), static_cast<unsigned>(gPainter.error), gUnder ? "under UI" : "over UI");
               pl::modmenu::DrawCommand c;
               c.type = pl::modmenu::DrawCommandType::Text;
               c.x = 60;
@@ -309,11 +408,17 @@ jobs:
               EGLint width = 0, height = 0;
               eglQuerySurface(display, surface, EGL_WIDTH, &width);
               eglQuerySurface(display, surface, EGL_HEIGHT, &height);
-              static unsigned frames = 0;
-              ++frames;
-              if (width > 0 && height > 0) gPainter.frame(width, height, frames % 4 == 0);
-              if (frames % 30 == 0) showStatus();
+              ++gFrames;
+              gScreenWidth = width;
+              gUnder = gDone;
+              if (!gDone && width > 0 && height > 0) {  // UI not spotted: draw on the finished frame
+                gDrawing = true;
+                gPainter.frame(width, height, gFrames % 4 == 0, true);
+                gDrawing = false;
+              }
+              if (gFrames % 30 == 0) showStatus();
             }
+            gWorld = gUi = gDone = false;
             return gSwap(display, surface);
           }
 
@@ -335,7 +440,7 @@ jobs:
                 builder.config(ob::kOres[i].key, ob::kOres[i].label, pl::modmenu::ConfigType::Toggle,
                                i == ob::Diamond ? "true" : "false");
               (void)builder.config("strength", "Beam brightness", pl::modmenu::ConfigType::SliderInt, "70", "10", "100")
-                  .config("minsize", "Ignore specks smaller than", pl::modmenu::ConfigType::SliderInt, "4", "1", "30")
+                  .config("minsize", "Ignore specks smaller than", pl::modmenu::ConfigType::SliderInt, "6", "1", "40")
                   .config("status", "Show status text", pl::modmenu::ConfigType::Toggle, "true")
                   .onConfigChanged([](std::string_view, std::string_view key, std::string_view value) {
                     const bool yes = value == "true" || value == "1";
@@ -351,6 +456,10 @@ jobs:
                   })
                   .registerModule();
               if (!gHooked) {
+                hookGl("glUniformMatrix4fv", reinterpret_cast<void *>(matrixHook), reinterpret_cast<void **>(&gMatrix));
+                hookGl("glDrawElements", reinterpret_cast<void *>(elementsHook), reinterpret_cast<void **>(&gElements));
+                hookGl("glDrawElementsInstanced", reinterpret_cast<void *>(instancedHook), reinterpret_cast<void **>(&gInstanced));
+                hookGl("glDrawArrays", reinterpret_cast<void *>(arraysHook), reinterpret_cast<void **>(&gArrays));
                 void *egl = dlopen("libEGL.so", RTLD_NOW);
                 void *target = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
                 gHooked = target && pl::memory::hook(target, reinterpret_cast<void *>(swapHook),
@@ -372,6 +481,7 @@ jobs:
 
           PL_REGISTER_MOD(OreBeams, gMod);
           OBEOF
+          sed -i 's/"0.1.0"/"0.3.0"/' CMakeLists.txt
           # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
           sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/' CMakeLists.txt
           grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
