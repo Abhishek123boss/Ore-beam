@@ -1,0 +1,386 @@
+name: Build Ore Beams
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the mod template
+        run: |
+          git clone https://github.com/QYCottage/levilauncher-android-mod-template .
+          git checkout d7d9cd815a3276b2aa8072765e1a0a1cf9f8d59f
+      - name: Install tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-28" "ndk;28.2.13676358"
+          sudo apt-get update
+          sudo apt-get install -y ninja-build
+      - name: Write mod code
+        run: |
+          cat > src/detect.hpp <<'OBEOF'
+          #pragma once
+          // Finds ore-coloured patches in a small copy of the screen. No game memory is read.
+          #include <algorithm>
+          #include <cstdint>
+          #include <vector>
+
+          namespace ob {
+
+          enum Ore { Diamond, Emerald, Gold, Redstone, Lapis, OreCount };
+          struct OreInfo { const char *key, *label; float hueLow, hueHigh, minSat, minVal; float r, g, b; };
+          inline const OreInfo kOres[OreCount] = {
+              {"diamond", "Diamond", 164, 186, 0.45f, 0.30f, 0.25f, 0.95f, 0.90f},
+              {"emerald", "Emerald", 130, 154, 0.65f, 0.30f, 0.10f, 1.00f, 0.40f},
+              {"gold", "Gold", 46, 62, 0.62f, 0.55f, 1.00f, 0.85f, 0.10f},
+              {"redstone", "Redstone", 353, 7, 0.85f, 0.35f, 1.00f, 0.10f, 0.10f},
+              {"lapis", "Lapis", 214, 232, 0.75f, 0.25f, 0.20f, 0.35f, 1.00f},
+          };
+
+          // Index of the ore this pixel looks like, or -1.
+          inline int classify(int r, int g, int b, unsigned enabled) {
+            const int hi = std::max({r, g, b}), lo = std::min({r, g, b});
+            if (hi == 0 || hi == lo) return -1;
+            const float d = static_cast<float>(hi - lo), sat = d / hi, val = hi / 255.f;
+            float hue = hi == r ? (g - b) / d : hi == g ? 2 + (b - r) / d : 4 + (r - g) / d;
+            hue *= 60;
+            if (hue < 0) hue += 360;
+            for (int i = 0; i < OreCount; ++i) {
+              const OreInfo &o = kOres[i];
+              if (!(enabled & 1u << i) || sat < o.minSat || val < o.minVal) continue;
+              const bool in = o.hueLow <= o.hueHigh ? hue >= o.hueLow && hue <= o.hueHigh
+                                                    : hue >= o.hueLow || hue <= o.hueHigh;
+              if (in) return i;
+            }
+            return -1;
+          }
+
+          struct Blob { int ore; float x, y; int size; };  // x, y in 0..1, y up
+
+          // rgba is bottom row first, as glReadPixels returns it.
+          inline std::vector<Blob> findBlobs(const uint8_t *rgba, int w, int h, unsigned enabled, int minSize) {
+            std::vector<int8_t> kind(static_cast<size_t>(w) * h, -1);
+            for (int y = 0; y < h; ++y)
+              for (int x = 0; x < w; ++x) {
+                // Leave out the hotbar (bottom) and the top buttons.
+                if (y < h * 0.17f || y > h * 0.90f) continue;
+                const uint8_t *p = rgba + (static_cast<size_t>(y) * w + x) * 4;
+                kind[static_cast<size_t>(y) * w + x] = static_cast<int8_t>(classify(p[0], p[1], p[2], enabled));
+              }
+            std::vector<Blob> out;
+            std::vector<int> stack;
+            for (int start = 0; start < w * h; ++start) {
+              const int ore = kind[start];
+              if (ore < 0) continue;
+              kind[start] = -1;
+              stack.assign(1, start);
+              long sx = 0, sy = 0;
+              int n = 0;
+              while (!stack.empty()) {
+                const int at = stack.back();
+                stack.pop_back();
+                const int x = at % w, y = at / w;
+                sx += x;
+                sy += y;
+                ++n;
+                // Ore specks are spaced apart, so join pixels a few steps away into one block.
+                for (int dy = -3; dy <= 3; ++dy)
+                  for (int dx = -3; dx <= 3; ++dx) {
+                    const int nx = x + dx, ny = y + dy;
+                    if (nx < 0 || ny < 0 || nx >= w || ny >= h || kind[ny * w + nx] != ore) continue;
+                    kind[ny * w + nx] = -1;
+                    stack.push_back(ny * w + nx);
+                  }
+              }
+              // Huge patches are sky, water or a menu, not ore.
+              if (n >= minSize && n < w * h / 25)
+                out.push_back({ore, (sx / static_cast<float>(n) + 0.5f) / w, (sy / static_cast<float>(n) + 0.5f) / h, n});
+            }
+            std::sort(out.begin(), out.end(), [](const Blob &a, const Blob &b) { return a.size > b.size; });
+            if (out.size() > 24) out.resize(24);
+            return out;
+          }
+
+          }  // namespace ob
+          OBEOF
+          cat > src/main.cpp <<'OBEOF'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
+          #include <atomic>
+          #include <cstdio>
+          #include <cstdlib>
+          #include <dlfcn.h>
+          #include <string>
+          #include <vector>
+
+          #include "detect.hpp"
+
+          namespace {
+
+          std::atomic<bool> gOn{true}, gStatus{true};
+          std::atomic<unsigned> gEnabled{1u << ob::Diamond};
+          std::atomic<int> gStrength{70}, gMinSize{4};
+
+          using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
+          SwapFn gSwap = nullptr;
+          bool gHooked = false;
+
+          constexpr int kW = 480, kH = 216;
+
+          struct Painter {
+            GLuint program = 0, vao = 0, vbo = 0, fbo = 0, rbo = 0;
+            std::vector<uint8_t> pixels = std::vector<uint8_t>(kW * kH * 4);
+            std::vector<ob::Blob> blobs;
+            GLenum error = GL_NO_ERROR;
+
+            static GLuint compile(GLenum type, const char *src) {
+              GLuint s = glCreateShader(type);
+              glShaderSource(s, 1, &src, nullptr);
+              glCompileShader(s);
+              return s;
+            }
+
+            bool init() {
+              GLuint vs = compile(GL_VERTEX_SHADER,
+                  "#version 300 es\nlayout(location=0) in vec2 p; layout(location=1) in vec4 c; out vec4 v;"
+                  "void main(){ v = c; gl_Position = vec4(p, 0.0, 1.0); }");
+              GLuint fs = compile(GL_FRAGMENT_SHADER,
+                  "#version 300 es\nprecision mediump float; in vec4 v; out vec4 o; void main(){ o = v; }");
+              program = glCreateProgram();
+              glAttachShader(program, vs);
+              glAttachShader(program, fs);
+              glLinkProgram(program);
+              glDeleteShader(vs);
+              glDeleteShader(fs);
+              GLint ok = 0;
+              glGetProgramiv(program, GL_LINK_STATUS, &ok);
+              if (!ok) return false;
+              glGenVertexArrays(1, &vao);
+              glGenBuffers(1, &vbo);
+              glGenFramebuffers(1, &fbo);
+              glGenRenderbuffers(1, &rbo);
+              glBindRenderbuffer(GL_RENDERBUFFER, rbo);
+              glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, kW, kH);
+              glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+              glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
+              return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            }
+
+            // Shrinks the finished frame and looks for ore colours in it.
+            void look(int width, int height) {
+              while (glGetError() != GL_NO_ERROR) {}
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
+              glBlitFramebuffer(0, 0, width, height, 0, 0, kW, kH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+              glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+              glPixelStorei(GL_PACK_ALIGNMENT, 4);
+              glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+              glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+              glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
+              glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+              error = glGetError();
+              if (error == GL_NO_ERROR) blobs = ob::findBlobs(pixels.data(), kW, kH, gEnabled, gMinSize);
+              else blobs.clear();
+            }
+
+            void beams(int width, int height) {
+              if (blobs.empty()) return;
+              std::vector<float> v;
+              const float alpha = gStrength / 100.f, half = 14.f / width;
+              for (const ob::Blob &b : blobs) {
+                const ob::OreInfo &o = ob::kOres[b.ore];
+                const float x = b.x * 2 - 1, y = b.y * 2 - 1;
+                auto point = [&](float px, float py, float a) {
+                  v.insert(v.end(), {px, py, o.r, o.g, o.b, a});
+                };
+                // Two halves: bright in the middle, clear at both sides.
+                for (float side : {-half, half}) {
+                  point(x, y, alpha);
+                  point(x + side, y, 0);
+                  point(x + side, 1, 0);
+                  point(x, y, alpha);
+                  point(x + side, 1, 0);
+                  point(x, 1, alpha * 0.35f);
+                }
+              }
+              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              glViewport(0, 0, width, height);
+              glUseProgram(program);
+              glBindVertexArray(vao);
+              glBindBuffer(GL_ARRAY_BUFFER, vbo);
+              glBufferData(GL_ARRAY_BUFFER, v.size() * sizeof(float), v.data(), GL_STREAM_DRAW);
+              glEnableVertexAttribArray(0);
+              glEnableVertexAttribArray(1);
+              glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 24, nullptr);
+              glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 24, reinterpret_cast<void *>(8));
+              glEnable(GL_BLEND);
+              glBlendEquation(GL_FUNC_ADD);
+              glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+              glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(v.size() / 6));
+            }
+
+            // Runs one frame and puts every GL setting it touches back.
+            void frame(int width, int height, bool scan) {
+              GLint prog, vaoOld, vbo0, pack, readFb, drawFb, rb, view[4];
+              GLint align, rowLength, skipRows, skipPixels, eqRgb, eqA, srcRgb, dstRgb, srcA, dstA;
+              glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+              glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vaoOld);
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &vbo0);
+              glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+              glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+              glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+              glGetIntegerv(GL_RENDERBUFFER_BINDING, &rb);
+              glGetIntegerv(GL_VIEWPORT, view);
+              glGetIntegerv(GL_PACK_ALIGNMENT, &align);
+              glGetIntegerv(GL_PACK_ROW_LENGTH, &rowLength);
+              glGetIntegerv(GL_PACK_SKIP_ROWS, &skipRows);
+              glGetIntegerv(GL_PACK_SKIP_PIXELS, &skipPixels);
+              glGetIntegerv(GL_BLEND_EQUATION_RGB, &eqRgb);
+              glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &eqA);
+              glGetIntegerv(GL_BLEND_SRC_RGB, &srcRgb);
+              glGetIntegerv(GL_BLEND_DST_RGB, &dstRgb);
+              glGetIntegerv(GL_BLEND_SRC_ALPHA, &srcA);
+              glGetIntegerv(GL_BLEND_DST_ALPHA, &dstA);
+              GLboolean mask[4];
+              glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+              const GLenum caps[] = {GL_DEPTH_TEST, GL_STENCIL_TEST, GL_SCISSOR_TEST, GL_CULL_FACE, GL_BLEND};
+              GLboolean on[5];
+              for (int i = 0; i < 5; ++i) { on[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+              glColorMask(1, 1, 1, 1);
+
+              if (program || init()) {
+                if (scan) look(width, height);
+                beams(width, height);
+              }
+
+              glUseProgram(prog);
+              glBindVertexArray(vaoOld);
+              glBindBuffer(GL_ARRAY_BUFFER, vbo0);
+              glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, readFb);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFb);
+              glBindRenderbuffer(GL_RENDERBUFFER, rb);
+              glViewport(view[0], view[1], view[2], view[3]);
+              glPixelStorei(GL_PACK_ALIGNMENT, align);
+              glPixelStorei(GL_PACK_ROW_LENGTH, rowLength);
+              glPixelStorei(GL_PACK_SKIP_ROWS, skipRows);
+              glPixelStorei(GL_PACK_SKIP_PIXELS, skipPixels);
+              glBlendEquationSeparate(eqRgb, eqA);
+              glBlendFuncSeparate(srcRgb, dstRgb, srcA, dstA);
+              glColorMask(mask[0], mask[1], mask[2], mask[3]);
+              for (int i = 0; i < 5; ++i) {
+                if (on[i]) glEnable(caps[i]);
+                else glDisable(caps[i]);
+              }
+            }
+          };
+
+          Painter gPainter;
+          EGLContext gContext = EGL_NO_CONTEXT;
+
+          void showStatus() {
+            std::vector<pl::modmenu::DrawCommand> commands;
+            if (gStatus) {
+              char line[160];
+              std::snprintf(line, sizeof line, "Ore Beams 0.1.0 | patches: %zu | gl error: 0x%x",
+                            gPainter.blobs.size(), static_cast<unsigned>(gPainter.error));
+              pl::modmenu::DrawCommand c;
+              c.type = pl::modmenu::DrawCommandType::Text;
+              c.x = 60;
+              c.y = 160;
+              c.size = 30;
+              c.color = 0xFFFFFFFF;
+              c.text = line;
+              commands.push_back(c);
+            }
+            pl::modmenu::submitDrawCommands("ore_beams", commands);
+          }
+
+          EGLBoolean swapHook(EGLDisplay display, EGLSurface surface) {
+            if (gOn && eglGetCurrentContext() != EGL_NO_CONTEXT) {
+              if (eglGetCurrentContext() != gContext) {  // new context: old GL objects are gone
+                gContext = eglGetCurrentContext();
+                gPainter = Painter{};
+              }
+              EGLint width = 0, height = 0;
+              eglQuerySurface(display, surface, EGL_WIDTH, &width);
+              eglQuerySurface(display, surface, EGL_HEIGHT, &height);
+              static unsigned frames = 0;
+              ++frames;
+              if (width > 0 && height > 0) gPainter.frame(width, height, frames % 4 == 0);
+              if (frames % 30 == 0) showStatus();
+            }
+            return gSwap(display, surface);
+          }
+
+          class OreBeams {
+          public:
+            bool load(pl::mod::ModContext &) { return true; }
+
+            bool enable(pl::mod::ModContext &context) {
+              gOn = true;
+              auto builder = pl::modmenu::ModuleBuilder("ore_beams", "Ore Beams");
+              builder.description("Light beams on ores you can see")
+                  .modId(context.id())
+                  .defaultEnabled(true)
+                  .onToggle([](std::string_view, bool enabled) {
+                    gOn = enabled;
+                    if (!enabled) pl::modmenu::submitDrawCommands("ore_beams", {});
+                  });
+              for (int i = 0; i < ob::OreCount; ++i)
+                builder.config(ob::kOres[i].key, ob::kOres[i].label, pl::modmenu::ConfigType::Toggle,
+                               i == ob::Diamond ? "true" : "false");
+              (void)builder.config("strength", "Beam brightness", pl::modmenu::ConfigType::SliderInt, "70", "10", "100")
+                  .config("minsize", "Ignore specks smaller than", pl::modmenu::ConfigType::SliderInt, "4", "1", "30")
+                  .config("status", "Show status text", pl::modmenu::ConfigType::Toggle, "true")
+                  .onConfigChanged([](std::string_view, std::string_view key, std::string_view value) {
+                    const bool yes = value == "true" || value == "1";
+                    const int number = std::atoi(std::string(value).c_str());
+                    for (int i = 0; i < ob::OreCount; ++i)
+                      if (key == ob::kOres[i].key) {
+                        if (yes) gEnabled |= 1u << i;
+                        else gEnabled &= ~(1u << i);
+                      }
+                    if (key == "strength" && number > 0) gStrength = number;
+                    if (key == "minsize" && number > 0) gMinSize = number;
+                    if (key == "status") gStatus = yes;
+                  })
+                  .registerModule();
+              if (!gHooked) {
+                void *egl = dlopen("libEGL.so", RTLD_NOW);
+                void *target = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
+                gHooked = target && pl::memory::hook(target, reinterpret_cast<void *>(swapHook),
+                                                     reinterpret_cast<void **>(&gSwap)) == 0;
+              }
+              context.logger().info(gHooked ? "Ore Beams hooked" : "Ore Beams hook failed");
+              return true;
+            }
+
+            bool disable() {
+              gOn = false;
+              return true;
+            }
+          };
+
+          OreBeams gMod;
+
+          }  // namespace
+
+          PL_REGISTER_MOD(OreBeams, gMod);
+          OBEOF
+          # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
+          sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/' CMakeLists.txt
+          grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
+          sed -i 's/"clange_me" CACHE STRING "LeviLauncher mod author"/"Abhi123boss" CACHE STRING "LeviLauncher mod author"/; s/"clange_me"/"ore_beams"/g; s/"Clange Me Mod"/"Ore Beams"/' CMakeLists.txt
+          echo 'target_link_libraries(ore_beams PRIVATE EGL GLESv3 dl)' >> CMakeLists.txt
+      - name: Build
+        shell: pwsh
+        run: ./scripts/package.ps1 -Abi arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OreBeams
+          path: build-arm64-v8a/*.levipack
