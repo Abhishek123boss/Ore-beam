@@ -27,14 +27,16 @@ jobs:
 
           namespace ob {
 
-          enum Ore { Diamond, Emerald, Gold, Redstone, Lapis, OreCount };
-          struct OreInfo { const char *key, *label; float hueLow, hueHigh, minSat, minVal; float r, g, b; };
+          enum Ore { Diamond, Emerald, Gold, Redstone, Lapis, Debris, OreCount };
+          struct OreInfo { const char *key, *label; float hueLow, hueHigh, minSat, minVal; float r, g, b; float maxSat = 1.f; bool inStone = true; };
           inline const OreInfo kOres[OreCount] = {
               {"diamond", "Diamond", 162, 188, 0.35f, 0.18f, 0.25f, 0.95f, 0.90f},
               {"emerald", "Emerald", 130, 154, 0.65f, 0.18f, 0.10f, 1.00f, 0.40f},
               {"gold", "Gold", 46, 62, 0.62f, 0.55f, 1.00f, 0.85f, 0.10f},
               {"redstone", "Redstone", 353, 7, 0.85f, 0.22f, 1.00f, 0.10f, 0.10f},
               {"lapis", "Lapis", 214, 232, 0.75f, 0.16f, 0.20f, 0.35f, 1.00f},
+              // The magenta outline from the Debris Marker texture pack.
+              {"debris", "Ancient debris", 295, 322, 0.70f, 0.14f, 1.00f, 0.00f, 0.86f, 1.00f, false},
           };
 
           // Index of the ore this pixel looks like, or -1.
@@ -47,7 +49,7 @@ jobs:
             if (hue < 0) hue += 360;
             for (int i = 0; i < OreCount; ++i) {
               const OreInfo &o = kOres[i];
-              if (!(enabled & 1u << i) || sat < o.minSat || val < o.minVal) continue;
+              if (!(enabled & 1u << i) || sat < o.minSat || sat > o.maxSat || val < o.minVal) continue;
               const bool in = o.hueLow <= o.hueHigh ? hue >= o.hueLow && hue <= o.hueHigh
                                                     : hue >= o.hueLow || hue <= o.hueHigh;
               if (in) return i;
@@ -79,7 +81,68 @@ jobs:
             return hi >= 20 && hi <= 200 && (hi - lo) * 4 <= hi;
           }
 
-          struct Blob { int ore; float x, y; int size; };  // x, y in 0..1, y up
+          // x, y in 0..1 with y up; x0..y1 is the box in scan pixels; d is the direction from the camera.
+          struct Blob { int ore; float x, y; int size, x0, y0, x1, y1; float d[3]; };
+
+          // Faces and specks of one block have overlapping boxes: join them so it gets one beam.
+          inline void mergeBlobs(std::vector<Blob> &b, int w, int h) {
+            for (bool again = true; again;) {
+              again = false;
+              for (size_t i = 0; i < b.size(); ++i)
+                for (size_t j = i + 1; j < b.size(); ++j) {
+                  Blob &p = b[i];
+                  const Blob &q = b[j];
+                  if (p.ore != q.ore || q.x0 > p.x1 + 1 || p.x0 > q.x1 + 1 || q.y0 > p.y1 + 1 || p.y0 > q.y1 + 1) continue;
+                  p.x0 = std::min(p.x0, q.x0);
+                  p.y0 = std::min(p.y0, q.y0);
+                  p.x1 = std::max(p.x1, q.x1);
+                  p.y1 = std::max(p.y1, q.y1);
+                  p.size += q.size;
+                  b.erase(b.begin() + j--);
+                  again = true;
+                }
+            }
+            for (Blob &p : b) {
+              p.x = (p.x0 + p.x1 + 1) / 2.f / w;
+              p.y = (p.y0 + p.y1 + 1) / 2.f / h;
+            }
+          }
+
+          // World direction seen at screen point (px, py in -1..1) by camera matrix m.
+          inline bool viewRay(const float *m, float px, float py, float *d) {
+            const float a[3] = {m[0] - px * m[3], m[4] - px * m[7], m[8] - px * m[11]};
+            const float b[3] = {m[1] - py * m[3], m[5] - py * m[7], m[9] - py * m[11]};
+            d[0] = a[1] * b[2] - a[2] * b[1];
+            d[1] = a[2] * b[0] - a[0] * b[2];
+            d[2] = a[0] * b[1] - a[1] * b[0];
+            float len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            if (len < 1e-6f) return false;
+            if (m[3] * d[0] + m[7] * d[1] + m[11] * d[2] < 0) len = -len;
+            for (int i = 0; i < 3; ++i) d[i] /= len;
+            return true;
+          }
+
+          struct Ray { float x, y, scale; };  // unit screen direction, and how much to shorten it
+
+          // The block faces turned toward the camera, as screen directions from the point seen along d.
+          inline std::vector<Ray> faceRays(const float *m, const float *d, int width, int height) {
+            std::vector<Ray> out;
+            const float w = m[3] * d[0] + m[7] * d[1] + m[11] * d[2];
+            if (w < 0.05f) return out;
+            const float px = (m[0] * d[0] + m[4] * d[1] + m[8] * d[2]) / w;
+            const float py = (m[1] * d[0] + m[5] * d[1] + m[9] * d[2]) / w;
+            const float focal = std::sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]) * width / 2;
+            for (int axis = 0; axis < 3; ++axis) {
+              const float side = d[axis] > 0 ? -1.f : 1.f;  // the other side of this axis is hidden
+              if (std::fabs(d[axis]) < 0.12f) continue;    // seen edge-on
+              const float *v = m + axis * 4;
+              const float x = side * (v[0] - px * v[3]) * width / 2, y = side * (v[1] - py * v[3]) * height / 2;
+              const float len = std::sqrt(x * x + y * y);
+              if (len < 1e-3f) continue;
+              out.push_back({x / len, y / len, std::max(0.35f, std::min(1.f, len / focal))});
+            }
+            return out;
+          }
 
           // rgba is bottom row first, as glReadPixels returns it.
           inline std::vector<Blob> findBlobs(const uint8_t *rgba, int w, int h, unsigned enabled, int minSize, bool skipHud = true) {
@@ -98,15 +161,12 @@ jobs:
               if (ore < 0) continue;
               kind[start] = -1;
               stack.assign(1, start);
-              long sx = 0, sy = 0;
               int n = 0;
               int x0 = w, x1 = 0, y0 = h, y1 = 0;
               while (!stack.empty()) {
                 const int at = stack.back();
                 stack.pop_back();
                 const int x = at % w, y = at / w;
-                sx += x;
-                sy += y;
                 ++n;
                 x0 = std::min(x0, x);
                 x1 = std::max(x1, x);
@@ -130,12 +190,65 @@ jobs:
                   const uint8_t *p = rgba + (static_cast<size_t>(y) * w + x) * 4;
                   stone += isStone(p[0], p[1], p[2]);
                 }
-              if (stone * 5 >= area && n * 10 <= area * 7)
-                out.push_back({ore, (sx / static_cast<float>(n) + 0.5f) / w, (sy / static_cast<float>(n) + 0.5f) / h, n});
+              const bool pass = kOres[ore].inStone ? stone * 5 >= area && n * 10 <= area * 7
+                                                     : n >= minSize * 4;  // a whole brown block, not a few specks
+              if (pass)
+                out.push_back({ore, 0, 0, n, x0, y0, x1, y1, {0, 0, 0}});
             }
+            mergeBlobs(out, w, h);
             std::sort(out.begin(), out.end(), [](const Blob &a, const Blob &b) { return a.size > b.size; });
             if (out.size() > 24) out.resize(24);
             return out;
+          }
+
+          }  // namespace ob
+          OBEOF
+          cat > src/pack.hpp <<'OBEOF'
+          #pragma once
+          // The Debris Marker texture pack, written into the game's resource_packs folder.
+          #include <cstdio>
+          #include <dirent.h>
+          #include <string>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          namespace ob {
+          inline const unsigned char kManifest[] = {123,10,32,32,34,102,111,114,109,97,116,95,118,101,114,115,105,111,110,34,58,32,50,44,10,32,32,34,104,101,97,100,101,114,34,58,32,123,10,32,32,32,32,34,110,97,109,101,34,58,32,34,68,101,98,114,105,115,32,77,97,114,107,101,114,34,44,10,32,32,32,32,34,100,101,115,99,114,105,112,116,105,111,110,34,58,32,34,77,97,103,101,110,116,97,32,111,117,116,108,105,110,101,32,111,110,32,97,110,99,105,101,110,116,32,100,101,98,114,105,115,44,32,102,111,114,32,79,114,101,32,66,101,97,109,115,34,44,10,32,32,32,32,34,117,117,105,100,34,58,32,34,50,102,101,52,51,50,52,50,45,100,57,56,57,45,52,56,57,56,45,97,97,99,52,45,52,56,99,101,53,56,50,100,56,99,57,55,34,44,10,32,32,32,32,34,118,101,114,115,105,111,110,34,58,32,91,10,32,32,32,32,32,32,49,44,10,32,32,32,32,32,32,48,44,10,32,32,32,32,32,32,48,10,32,32,32,32,93,44,10,32,32,32,32,34,109,105,110,95,101,110,103,105,110,101,95,118,101,114,115,105,111,110,34,58,32,91,10,32,32,32,32,32,32,49,44,10,32,32,32,32,32,32,50,49,44,10,32,32,32,32,32,32,48,10,32,32,32,32,93,10,32,32,125,44,10,32,32,34,109,111,100,117,108,101,115,34,58,32,91,10,32,32,32,32,123,10,32,32,32,32,32,32,34,116,121,112,101,34,58,32,34,114,101,115,111,117,114,99,101,115,34,44,10,32,32,32,32,32,32,34,117,117,105,100,34,58,32,34,100,99,56,56,56,54,52,48,45,57,53,55,55,45,52,49,56,100,45,98,97,50,102,45,54,55,48,52,57,57,49,99,98,97,99,51,34,44,10,32,32,32,32,32,32,34,118,101,114,115,105,111,110,34,58,32,91,10,32,32,32,32,32,32,32,32,49,44,10,32,32,32,32,32,32,32,32,48,44,10,32,32,32,32,32,32,32,32,48,10,32,32,32,32,32,32,93,10,32,32,32,32,125,10,32,32,93,10,125};
+          inline const unsigned char kSide[] = {137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,16,0,0,0,16,8,6,0,0,0,31,243,255,97,0,0,1,128,73,68,65,84,120,94,197,147,187,74,3,97,16,133,103,47,185,146,4,18,242,32,162,141,40,130,22,162,141,26,5,131,34,232,171,217,137,136,160,34,22,10,118,22,98,161,15,224,43,132,36,176,185,110,178,43,223,145,93,132,181,179,112,154,63,59,115,230,204,57,51,196,137,237,51,182,63,132,251,135,94,133,159,16,28,174,159,218,104,52,178,66,161,96,142,227,152,235,186,54,28,14,205,247,125,155,205,102,130,81,11,195,80,184,167,143,59,229,82,5,131,193,192,170,213,170,0,65,16,216,100,50,177,82,169,36,34,222,56,142,85,35,26,141,70,42,60,37,96,10,128,40,138,212,224,121,158,72,249,70,81,46,151,19,41,47,185,36,82,130,114,185,172,28,32,154,81,241,240,118,109,197,98,81,4,55,47,23,194,228,243,121,17,39,145,238,128,233,20,235,245,186,188,63,190,223,106,47,225,56,84,115,107,245,216,60,247,155,184,82,169,100,9,144,133,79,166,221,191,94,217,193,218,137,5,253,64,68,52,179,64,234,9,46,99,1,64,175,215,83,190,189,113,38,53,52,239,173,28,201,210,229,243,185,117,187,93,13,224,50,25,11,156,6,249,188,236,129,230,173,197,150,69,195,72,39,219,92,216,213,62,80,129,141,95,21,244,251,125,155,207,231,106,222,89,110,91,173,86,83,51,191,155,205,166,166,163,148,211,102,8,8,182,204,153,240,143,215,241,120,108,219,75,251,170,113,102,200,169,99,41,67,192,21,56,15,47,147,18,50,84,32,27,223,228,168,79,167,211,236,14,0,50,17,16,59,192,14,158,217,9,146,59,157,142,190,169,253,12,231,223,255,141,95,191,133,216,124,88,75,26,66,0,0,0,0,73,69,78,68,174,66,96,130};
+          inline const unsigned char kTop[] = {137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,16,0,0,0,16,8,6,0,0,0,31,243,255,97,0,0,1,89,73,68,65,84,120,94,197,147,187,78,195,64,16,69,199,175,56,241,163,136,127,134,18,33,81,82,2,18,5,66,226,203,104,83,208,80,80,210,82,240,11,124,130,19,41,137,31,121,218,232,140,181,43,71,78,151,130,145,44,219,187,123,239,204,189,215,118,90,249,109,229,130,114,47,192,106,249,134,224,238,234,65,182,219,173,4,65,160,215,126,191,151,182,109,37,73,18,61,194,59,235,142,227,72,81,20,242,249,243,126,74,16,199,177,248,126,199,231,121,158,2,198,227,177,52,77,35,163,209,72,215,235,186,214,53,246,77,89,9,135,195,193,110,64,68,103,215,117,181,227,122,189,150,221,110,167,100,166,137,41,43,1,86,70,6,52,251,122,59,107,205,253,245,179,28,143,199,147,9,44,65,89,150,186,73,23,234,233,246,85,230,243,185,132,97,40,81,20,41,41,218,211,52,85,175,6,18,56,104,192,70,47,227,50,213,98,177,176,128,213,106,165,114,7,4,24,4,192,104,100,34,72,49,23,31,40,238,16,246,203,74,48,17,113,167,38,147,137,250,1,32,203,178,46,50,223,215,20,32,30,152,8,59,218,170,170,210,189,143,239,217,192,72,192,164,177,92,46,207,167,48,157,78,37,207,115,121,188,121,209,232,48,149,110,16,147,146,83,118,82,250,50,172,4,28,134,29,128,73,131,103,214,32,198,19,243,85,110,54,155,225,4,176,2,228,194,7,204,227,32,210,72,135,47,147,38,253,4,212,216,127,255,27,255,0,108,98,180,142,234,33,78,161,0,0,0,0,73,69,78,68,174,66,96,130};
+
+          // An open world keeps files open under .../com.mojang/minecraftWorlds/, which gives the path.
+          inline std::string comMojang() {
+            DIR *dir = opendir("/proc/self/fd");
+            if (!dir) return {};
+            std::string found;
+            while (dirent *e = readdir(dir)) {
+              char target[1024];
+              const std::string link = std::string("/proc/self/fd/") + e->d_name;
+              const ssize_t n = readlink(link.c_str(), target, sizeof target - 1);
+              if (n <= 0) continue;
+              const std::string path(target, n);
+              const auto at = path.find("/minecraftWorlds/");
+              if (at != std::string::npos) { found = path.substr(0, at); break; }
+            }
+            closedir(dir);
+            return found;
+          }
+
+          inline bool writeFile(const std::string &path, const unsigned char *data, size_t size) {
+            FILE *f = std::fopen(path.c_str(), "wb");
+            if (!f) return false;
+            const bool ok = std::fwrite(data, 1, size, f) == size;
+            return std::fclose(f) == 0 && ok;
+          }
+
+          inline bool installPack(const std::string &root) {
+            const std::string pack = root + "/resource_packs/DebrisMarker";
+            for (const std::string &folder : {root + "/resource_packs", pack, pack + "/textures", pack + "/textures/blocks"})
+              mkdir(folder.c_str(), 0775);  // already existing is fine
+            return writeFile(pack + "/manifest.json", kManifest, sizeof kManifest) &&
+                   writeFile(pack + "/textures/blocks/ancient_debris_side.png", kSide, sizeof kSide) &&
+                   writeFile(pack + "/textures/blocks/ancient_debris_top.png", kTop, sizeof kTop);
           }
 
           }  // namespace ob
@@ -150,26 +263,34 @@ jobs:
           #include <atomic>
           #include <cstdio>
           #include <cstdlib>
+          #include <cstring>
           #include <dlfcn.h>
           #include <string>
           #include <vector>
 
           #include "detect.hpp"
+          #include "pack.hpp"
 
           namespace {
 
           std::atomic<bool> gOn{true}, gStatus{true};
           std::atomic<unsigned> gEnabled{1u << ob::Diamond};
-          std::atomic<int> gStrength{70}, gMinSize{6};
+          std::atomic<int> gStrength{70}, gMinSize{4};
+          std::atomic<int> gLength{30}, gWidth{24}, gShape{1}, gStyle{1};
+          std::atomic<uint32_t> gColor[ob::OreCount] = {{0x40F2E6}, {0x1AFF66}, {0xFFD91A}, {0xFF1A1A}, {0x3359FF}, {0xFF00DC}};
 
           using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
           SwapFn gSwap = nullptr;
           bool gHooked = false;
 
-          constexpr int kW = 800, kH = 360;
+          constexpr int kW = 640, kH = 288;
 
           struct Painter {
-            GLuint program = 0, vao = 0, vbo = 0, fbo = 0, rbo = 0;
+            GLuint program = 0, vao = 0, vbo = 0, fbo = 0, rbo = 0, pbo = 0;
+            GLsync pending = nullptr;  // a screen copy the graphics chip is still making
+            float shot[16] = {};       // camera when that copy was taken
+            bool shotCamera = false, shotOverUi = false, aimed = false;
+            unsigned waited = 100;
             std::vector<uint8_t> pixels = std::vector<uint8_t>(kW * kH * 4);
             std::vector<ob::Blob> blobs;
             GLenum error = GL_NO_ERROR;
@@ -198,6 +319,9 @@ jobs:
               if (!ok) return false;
               glGenVertexArrays(1, &vao);
               glGenBuffers(1, &vbo);
+              glGenBuffers(1, &pbo);
+              glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+              glBufferData(GL_PIXEL_PACK_BUFFER, kW * kH * 4, nullptr, GL_STREAM_READ);
               glGenFramebuffers(1, &fbo);
               glGenRenderbuffers(1, &rbo);
               glBindRenderbuffer(GL_RENDERBUFFER, rbo);
@@ -207,49 +331,88 @@ jobs:
               return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
             }
 
-            // Shrinks the finished frame and looks for ore colours in it.
-            void look(GLuint target, int width, int height, bool overUi) {
+            // Starts a small copy of the frame without waiting for it, so the game keeps its speed.
+            void look(GLuint target, int width, int height, bool overUi, const float *camera) {
+              if (pending || ++waited < 5) return;
+              waited = 0;
               while (glGetError() != GL_NO_ERROR) {}
               glBindFramebuffer(GL_READ_FRAMEBUFFER, target);
               glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo);
               glBlitFramebuffer(0, 0, width, height, 0, 0, kW, kH, GL_COLOR_BUFFER_BIT, GL_NEAREST);
               glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
-              glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+              glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
               glPixelStorei(GL_PACK_ALIGNMENT, 4);
               glPixelStorei(GL_PACK_ROW_LENGTH, 0);
               glPixelStorei(GL_PACK_SKIP_ROWS, 0);
               glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
-              glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+              glReadPixels(0, 0, kW, kH, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
               error = glGetError();
-              if (error == GL_NO_ERROR) blobs = ob::findBlobs(pixels.data(), kW, kH, gEnabled, gMinSize, overUi);
-              else blobs.clear();
+              if (error != GL_NO_ERROR) { blobs.clear(); return; }
+              pending = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+              shotCamera = camera != nullptr;
+              shotOverUi = overUi;
+              if (camera) std::memcpy(shot, camera, sizeof shot);
             }
 
-            void beams(GLuint target, int width, int height) {
+            // Picks the copy up once it is ready.
+            void collect() {
+              if (!pending) return;
+              const GLenum state = glClientWaitSync(pending, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
+              if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED) return;
+              glDeleteSync(pending);
+              pending = nullptr;
+              glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+              void *data = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kW * kH * 4, GL_MAP_READ_BIT);
+              if (!data) return;
+              std::memcpy(pixels.data(), data, pixels.size());
+              glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+              blobs = ob::findBlobs(pixels.data(), kW, kH, gEnabled, gMinSize, shotOverUi);
+              aimed = shotCamera;
+              if (aimed)
+                for (ob::Blob &b : blobs)
+                  if (!ob::viewRay(shot, b.x * 2 - 1, b.y * 2 - 1, b.d)) aimed = false;
+            }
+
+            void beams(GLuint target, int width, int height, const float *camera) {
               if (blobs.empty()) return;
               std::vector<float> v;
-              const float alpha = gStrength / 100.f, half = 14.f, length = height * 0.3f;
-              // One ray up, down, left and right, so it shows whichever way the face points.
-              const float ways[4][2] = {{0, 1}, {0, -1}, {-1, 0}, {1, 0}};
+              const float alpha = gStrength / 100.f, half = gWidth / 2.f, length = height * gLength / 100.f;
+              const int shape = gShape, style = gStyle;
               for (const ob::Blob &b : blobs) {
-                const ob::OreInfo &o = ob::kOres[b.ore];
-                const float x = b.x * width, y = b.y * height;
-                for (const auto &w : ways) {
+                const uint32_t rgb = gColor[b.ore];
+                const float cr = (rgb >> 16 & 255) / 255.f, cg = (rgb >> 8 & 255) / 255.f, cb = (rgb & 255) / 255.f;
+                float x = b.x * width, y = b.y * height;
+                // Follow the block as the camera turns, even between scans.
+                if (aimed && camera) {
+                  const float w = camera[3] * b.d[0] + camera[7] * b.d[1] + camera[11] * b.d[2];
+                  if (w < 0.05f) continue;
+                  x = ((camera[0] * b.d[0] + camera[4] * b.d[1] + camera[8] * b.d[2]) / w + 1) * width / 2;
+                  y = ((camera[1] * b.d[0] + camera[5] * b.d[1] + camera[9] * b.d[2]) / w + 1) * height / 2;
+                }
+                std::vector<ob::Ray> rays;
+                if (shape == 2) rays = {{0, 1, 1}, {0, -1, 1}, {-1, 0, 1}, {1, 0, 1}};
+                else if (shape == 1 && aimed && camera) rays = ob::faceRays(camera, b.d, width, height);
+                else rays = {{0, 1, 1}};
+                for (const ob::Ray &ray : rays) {
                   auto point = [&](float along, float across, float a) {
-                    const float px = x + w[0] * along - w[1] * across, py = y + w[1] * along + w[0] * across;
-                    v.insert(v.end(), {px / width * 2 - 1, py / height * 2 - 1, o.r, o.g, o.b, a});
+                    const float px = x + ray.x * along - ray.y * across, py = y + ray.y * along + ray.x * across;
+                    v.insert(v.end(), {px / width * 2 - 1, py / height * 2 - 1, cr, cg, cb, a});
                   };
-                  // Bright in the middle, clear at the sides and the tip.
+                  const float end = length * ray.scale;
+                  const float edge = style == 2 ? alpha : 0.f;      // solid keeps its sides bright
+                  const float tip = style == 2 ? alpha : 0.f;       // and its end
+                  const float tipWidth = style == 3 ? 0.f : 1.f;    // pointed narrows to nothing
                   for (float side : {-half, half}) {
                     point(0, 0, alpha);
-                    point(0, side, 0);
-                    point(length, side, 0);
+                    point(0, side, edge);
+                    point(end, side * tipWidth, edge * tip);
                     point(0, 0, alpha);
-                    point(length, side, 0);
-                    point(length, 0, 0);
+                    point(end, side * tipWidth, edge * tip);
+                    point(end, 0, tip);
                   }
                 }
               }
+              if (v.empty()) return;
               glBindFramebuffer(GL_FRAMEBUFFER, target);
               glViewport(0, 0, width, height);
               glUseProgram(program);
@@ -267,7 +430,7 @@ jobs:
             }
 
             // Runs one frame and puts every GL setting it touches back.
-            void frame(int width, int height, bool scan, bool overUi) {
+            void frame(int width, int height, bool overUi, const float *camera) {
               GLint prog, vaoOld, vbo0, pack, readFb, drawFb, rb, view[4];
               GLint align, rowLength, skipRows, skipPixels, eqRgb, eqA, srcRgb, dstRgb, srcA, dstA;
               glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -298,8 +461,9 @@ jobs:
               if (program || init()) {
                 // Under the UI, draw into whatever the game is drawing into right now.
                 const GLuint target = overUi ? 0 : static_cast<GLuint>(drawFb);
-                if (scan) look(target, width, height, overUi);
-                beams(target, width, height);
+                collect();
+                look(target, width, height, overUi, camera);
+                beams(target, width, height, camera);
               }
 
               glUseProgram(prog);
@@ -329,6 +493,28 @@ jobs:
 
           // Per frame: world camera seen, then the UI camera, then beams go in between.
           thread_local bool gWorld = false, gUi = false, gDone = false, gDrawing = false;
+
+          // The camera is the world matrix uploaded most often in a frame.
+          struct Picker {
+            float mats[16][16];
+            int hits[16];
+            int used = 0;
+            void add(const float *m) {
+              if (std::fabs(m[12]) > 1.5f || std::fabs(m[13]) > 1.5f || std::fabs(m[15]) > 1.5f) return;
+              for (int i = 0; i < used; ++i)
+                if (std::memcmp(mats[i], m, sizeof mats[i]) == 0) { ++hits[i]; return; }
+              if (used == 16) return;
+              std::memcpy(mats[used], m, sizeof mats[used]);
+              hits[used++] = 1;
+            }
+            const float *best() const {
+              int b = -1;
+              for (int i = 0; i < used; ++i)
+                if (b < 0 || hits[i] > hits[b]) b = i;
+              return b < 0 ? nullptr : mats[b];
+            }
+          };
+          thread_local Picker gPicker;
           bool gUnder = false;
           unsigned gFrames = 0;
           int gScreenWidth = 0;
@@ -346,7 +532,10 @@ jobs:
             if (!gDrawing && !gDone && gOn && value && count >= 1) {
               float m[16];
               for (int i = 0; i < 16; ++i) m[i] = transpose ? value[(i % 4) * 4 + i / 4] : value[i];
-              if (ob::isWorldViewProj(m)) gWorld = true;
+              if (ob::isWorldViewProj(m)) {
+                gWorld = true;
+                gPicker.add(m);
+              }
               else if (gWorld && ob::isUiProj(m)) gUi = true;
             }
             gMatrix(location, count, transpose, value);
@@ -358,7 +547,7 @@ jobs:
             glGetIntegerv(GL_VIEWPORT, view);
             if (view[2] * 2 < gScreenWidth || view[3] <= 0) return;
             gDrawing = true;
-            gPainter.frame(view[2], view[3], gFrames % 4 == 0, false);
+            gPainter.frame(view[2], view[3], false, gPicker.best());
             gDrawing = false;
             gDone = true;
           }
@@ -381,11 +570,22 @@ jobs:
             if (void *target = gl ? dlsym(gl, name) : nullptr) pl::memory::hook(target, detour, original);
           }
 
+          const char *gPackNote = "open one of your own worlds to add it";
+          bool gPackDone = false;
+
+          void addPack() {
+            const std::string root = ob::comMojang();
+            if (root.empty()) return;
+            gPackDone = true;
+            gPackNote = ob::installPack(root) ? "added: restart, then turn it on in Global Resources"
+                                              : "could not be written, import the .mcpack instead";
+          }
+
           void showStatus() {
             std::vector<pl::modmenu::DrawCommand> commands;
             if (gStatus) {
               char line[160];
-              std::snprintf(line, sizeof line, "Ore Beams 0.3.0 | patches: %zu | gl error: 0x%x | %s",
+              std::snprintf(line, sizeof line, "Ore Beams 0.7.0 | blocks: %zu | gl error: 0x%x | %s",
                             gPainter.blobs.size(), static_cast<unsigned>(gPainter.error), gUnder ? "under UI" : "over UI");
               pl::modmenu::DrawCommand c;
               c.type = pl::modmenu::DrawCommandType::Text;
@@ -394,6 +594,12 @@ jobs:
               c.size = 30;
               c.color = 0xFFFFFFFF;
               c.text = line;
+              commands.push_back(c);
+            }
+            if (gStatus && (gEnabled & 1u << ob::Debris)) {
+              pl::modmenu::DrawCommand c = commands.back();
+              c.y += 40;
+              c.text = std::string("Debris pack ") + gPackNote;
               commands.push_back(c);
             }
             pl::modmenu::submitDrawCommands("ore_beams", commands);
@@ -413,13 +619,26 @@ jobs:
               gUnder = gDone;
               if (!gDone && width > 0 && height > 0) {  // UI not spotted: draw on the finished frame
                 gDrawing = true;
-                gPainter.frame(width, height, gFrames % 4 == 0, true);
+                gPainter.frame(width, height, true, gPicker.best());
                 gDrawing = false;
               }
+              if (!gPackDone && gFrames % 300 == 0) addPack();
               if (gFrames % 30 == 0) showStatus();
             }
             gWorld = gUi = gDone = false;
+            gPicker.used = 0;
             return gSwap(display, surface);
+          }
+
+          // The colour picker sends "#RRGGBB", "#AARRGGBB" or a whole number.
+          uint32_t parseColor(std::string text, uint32_t fallback) {
+            const bool hash = !text.empty() && text[0] == '#';
+            if (hash) text.erase(0, 1);
+            if (text.empty()) return fallback;
+            const bool hex = hash || text.size() == 6 || text.size() == 8;
+            char *end = nullptr;
+            const long long n = std::strtoll(text.c_str(), &end, hex ? 16 : 10);
+            return *end ? fallback : static_cast<uint32_t>(n) & 0xFFFFFF;
           }
 
           class OreBeams {
@@ -436,22 +655,41 @@ jobs:
                     gOn = enabled;
                     if (!enabled) pl::modmenu::submitDrawCommands("ore_beams", {});
                   });
-              for (int i = 0; i < ob::OreCount; ++i)
+              for (int i = 0; i < ob::OreCount; ++i) {
+                char color[8];
+                std::snprintf(color, sizeof color, "#%06X", static_cast<unsigned>(gColor[i]));
                 builder.config(ob::kOres[i].key, ob::kOres[i].label, pl::modmenu::ConfigType::Toggle,
-                               i == ob::Diamond ? "true" : "false");
-              (void)builder.config("strength", "Beam brightness", pl::modmenu::ConfigType::SliderInt, "70", "10", "100")
-                  .config("minsize", "Ignore specks smaller than", pl::modmenu::ConfigType::SliderInt, "6", "1", "40")
-                  .config("status", "Show status text", pl::modmenu::ConfigType::Toggle, "true")
+                               i == ob::Diamond ? "true" : "false")
+                    .config(std::string(ob::kOres[i].key) + "_color", std::string(ob::kOres[i].label) + " beam colour",
+                            pl::modmenu::ConfigType::Color, color);
+              }
+              using Type = pl::modmenu::ConfigType;
+              (void)builder.config("shape", "Shape: 1 faces, 2 four-way, 3 up", Type::SliderInt, "1", "1", "3")
+                  .config("style", "Style: 1 soft, 2 solid, 3 pointed", Type::SliderInt, "1", "1", "3")
+                  .config("length", "Beam length (% of screen)", Type::SliderInt, "30", "5", "100")
+                  .config("width", "Beam width", Type::SliderInt, "24", "4", "80")
+                  .config("strength", "Beam brightness", Type::SliderInt, "70", "10", "100")
+                  .config("minsize", "Ignore specks smaller than", Type::SliderInt, "4", "1", "40")
+                  .config("status", "Show status text", Type::Toggle, "true")
                   .onConfigChanged([](std::string_view, std::string_view key, std::string_view value) {
                     const bool yes = value == "true" || value == "1";
                     const int number = std::atoi(std::string(value).c_str());
-                    for (int i = 0; i < ob::OreCount; ++i)
+                    for (int i = 0; i < ob::OreCount; ++i) {
                       if (key == ob::kOres[i].key) {
                         if (yes) gEnabled |= 1u << i;
                         else gEnabled &= ~(1u << i);
                       }
-                    if (key == "strength" && number > 0) gStrength = number;
-                    if (key == "minsize" && number > 0) gMinSize = number;
+                      if (key == std::string(ob::kOres[i].key) + "_color")
+                        gColor[i] = parseColor(std::string(value), gColor[i]);
+                    }
+                    if (number > 0) {
+                      if (key == "shape") gShape = number;
+                      if (key == "style") gStyle = number;
+                      if (key == "length") gLength = number;
+                      if (key == "width") gWidth = number;
+                      if (key == "strength") gStrength = number;
+                      if (key == "minsize") gMinSize = number;
+                    }
                     if (key == "status") gStatus = yes;
                   })
                   .registerModule();
@@ -481,7 +719,7 @@ jobs:
 
           PL_REGISTER_MOD(OreBeams, gMod);
           OBEOF
-          sed -i 's/"0.1.0"/"0.3.0"/' CMakeLists.txt
+          sed -i 's/"0.1.0"/"0.7.0"/' CMakeLists.txt
           # Menu structs must match LeviLauncher 1.7.8, or the game crashes on start.
           sed -i 's/GIT_TAG 0.2.2/GIT_TAG cc08b40a31471d3e2dedb267f5f17b28da2b0604/' CMakeLists.txt
           grep -q cc08b40a31471d3e2dedb267f5f17b28da2b0604 CMakeLists.txt
